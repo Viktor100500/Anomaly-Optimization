@@ -1,0 +1,255 @@
+--- a/src/3rd party/luajit-2/src/lj_gc.c
++++ b/src/3rd party/luajit-2/src/lj_gc.c
+@@ -10,6 +10,7 @@
+ #define LUA_CORE
+ 
+ #include "lj_obj.h"
++#include "lj_dispatch.h"
+ #include "lj_gc.h"
+ #include "lj_err.h"
+ #include "lj_str.h"
+@@ -19,6 +20,7 @@
+ #include "lj_meta.h"
+ #include "lj_state.h"
+ #include "lj_frame.h"
++#include <emmintrin.h>
+ #if LJ_HASFFI
+ #include "lj_ctype.h"
+ #include "lj_cdata.h"
+@@ -125,19 +127,43 @@
+ }
+ 
+ /* Separate userdata objects to be finalized to mmudata list. */
+-size_t lj_gc_separateudata(global_State *g, int all)
++/* Default 47: move finalized objects to regular sweep, mark during
++   separation when possible, prefetch 16 entries ahead and reuse positive
++   metatable lookups during a single atomic pass. Mode 0 is for VM tests. */
++int aoUserdataMode = 47;
++static size_t gc_separate_list(global_State *g, int all, int mark_now)
+ {
+   size_t m = 0;
+   GCRef *p = &mainthread(g)->nextgc;
+   GCobj *o;
++  GCtab *known_finalizer = NULL;
++  GCudata *previous[16] = {0};
++  uint32_t ix = 0;
++  int hints = !all && (aoUserdataMode & 4);
++  GG_State *gg = G2GG(g);
++  memset(gg->udrecent, 0, sizeof(gg->udrecent));
++  gg->udcursor = 0;
+   while ((o = gcref(*p)) != NULL) {
++    /* Traverse only nextgc. Never dereference a prefetch hint. */
++    GCudata *ud = gco2ud(o);
++    if (hints && ud->align1)
++      _mm_prefetch((const char *)(uintptr_t)ud->align1, _MM_HINT_T0);
++    ud->align1 = 0;
++    if (hints && !iswhite(o) && !isfinalized(ud)) {
++      uint32_t j = ix++ & 15;
++      if (previous[j]) previous[j]->align1 = (uint32_t)(uintptr_t)ud;
++      previous[j] = ud;
++    }
+     if (!(iswhite(o) || all) || isfinalized(gco2ud(o))) {
+       p = &o->gch.nextgc;  /* Nothing to do. */
+-    } else if (!lj_meta_fastg(g, tabref(gco2ud(o)->metatable), MM_gc)) {
++    } else if (!(known_finalizer && known_finalizer == tabref(ud->metatable)) &&
++               !lj_meta_fastg(g, tabref(ud->metatable), MM_gc)) {
+       markfinalized(o);  /* Done, as there's no __gc metamethod. */
+       p = &o->gch.nextgc;
+     } else {  /* Otherwise move userdata to be finalized to mmudata list. */
+-      m += sizeudata(gco2ud(o));
++      /* No Lua code or finalizer runs during separation. */
++      if (!all && (aoUserdataMode & 32)) known_finalizer = tabref(ud->metatable);
++      m += sizeudata(ud);
+       markfinalized(o);
+       *p = o->gch.nextgc;
+       if (gcref(g->gc.mmudata)) {  /* Link to end of mmudata list. */
+@@ -149,9 +175,20 @@
+ 	setgcref(o->gch.nextgc, o);
+ 	setgcref(g->gc.mmudata, o);
+       }
++      /* White userdata can only queue tables here. Table propagation
++         happens after separation, preserving candidate order. */
++      if (mark_now) {
++        makewhite(g, o);
++        gc_mark(g, o);
++      }
+     }
+   }
+   return m;
++}
++
++size_t lj_gc_separateudata(global_State *g, int all)
++{
++  return gc_separate_list(g, all, 0);
+ }
+ 
+ /* -- Propagation phase --------------------------------------------------- */
+@@ -512,9 +549,15 @@
+     return;
+   }
+ #endif
+-  /* Add userdata back to the main userdata list and make it white. */
+-  setgcrefr(o->gch.nextgc, mainthread(g)->nextgc);
+-  setgcref(mainthread(g)->nextgc, o);
++  /* All finalized objects, including those resurrected by __gc, still
++     go through normal sweeping. They are no longer candidates for __gc. */
++  if (aoUserdataMode & 1) {
++    setgcrefr(o->gch.nextgc, g->gc.root);
++    setgcref(g->gc.root, o);
++  } else {
++    setgcrefr(o->gch.nextgc, mainthread(g)->nextgc);
++    setgcref(mainthread(g)->nextgc, o);
++  }
+   makewhite(g, o);
+   /* Resolve the __gc metamethod. */
+   mo = lj_meta_fastg(g, tabref(gco2ud(o)->metatable), MM_gc);
+@@ -572,6 +615,7 @@
+ static void atomic(global_State *g, lua_State *L)
+ {
+   size_t udsize;
++  int mark_now;
+ 
+   gc_mark_uv(g);  /* Need to remark open upvalues (the thread may be dead). */
+   gc_propagate_gray(g);  /* Propagate any left-overs. */
+@@ -588,8 +632,9 @@
+   setgcrefnull(g->gc.grayagain);
+   gc_propagate_gray(g);  /* Propagate it. */
+ 
+-  udsize = lj_gc_separateudata(g, 0);  /* Separate userdata to be finalized. */
+-  gc_mark_mmudata(g);  /* Mark them. */
++  mark_now = (aoUserdataMode & 2) && !gcref(g->gc.mmudata);
++  udsize = gc_separate_list(g, 0, mark_now);
++  if (!mark_now) gc_mark_mmudata(g);
+   udsize += gc_propagate_gray(g);  /* And propagate the marks. */
+ 
+   /* All marking done, clear weak tables. */
+@@ -864,3 +909,28 @@
+   return p;
+ }
+ 
++
++/* This helper is called by CLevel only. The standard API (lj_api.c) can drain
++   arbitrarily large accumulated GC debt in one call; the game ignores its
++   completion flag. Stop between steps as the normal allocation path does.
++   Keep the same byte target and the exact state, debt and threshold left by
++   the last step. No partial atomic phase is returned to the mutator.
++   The extra margin allows repayment of old debt on top of a normal frame.
++   Do not throttle an unusually large heap during exceptional loads. */
++unsigned ao_frame_gc(lua_State *L, int data)
++{
++  global_State *g = G(L);
++  unsigned steps = 0;
++  MSize a = (MSize)data << 10;
++  unsigned cap = (unsigned)data * 2 + 8;
++  g->gc.threshold = (a <= g->gc.total) ? (g->gc.total - a) : 0;
++  while (g->gc.total >= g->gc.threshold) {
++    ++steps;
++    if (lj_gc_step(L) > 0) break;
++    if (steps >= cap && g->gc.total >= g->gc.threshold &&
++        g->gc.total < (192u << 20)) {
++      break;
++    }
++  }
++  return steps;
++}
+--- a/src/3rd party/luajit-2/src/lj_state.c
++++ b/src/3rd party/luajit-2/src/lj_state.c
+@@ -10,6 +10,7 @@
+ #define LUA_CORE
+ 
+ #include "lj_obj.h"
++#include "lj_dispatch.h"
+ #include "lj_gc.h"
+ #include "lj_err.h"
+ #include "lj_str.h"
+--- a/src/3rd party/luajit-2/src/lj_udata.c
++++ b/src/3rd party/luajit-2/src/lj_udata.c
+@@ -7,8 +7,10 @@
+ #define LUA_CORE
+ 
+ #include "lj_obj.h"
++#include "lj_dispatch.h"
+ #include "lj_gc.h"
+ #include "lj_udata.h"
++extern int aoUserdataMode;
+ 
+ GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env)
+ {
+@@ -18,6 +20,13 @@
+   ud->gct = ~LJ_TUDATA;
+   ud->udtype = UDTYPE_USERDATA;
+   ud->len = sz;
++  ud->align1 = 0;
++  if (aoUserdataMode & 4) {
++    GG_State *gg = G2GG(g);
++    uint32_t i = gg->udcursor++ & 15;
++    ud->align1 = gg->udrecent[i];
++    gg->udrecent[i] = (uint32_t)(uintptr_t)ud;
++  }
+   /* NOBARRIER: The GCudata is new (marked white). */
+   setgcrefnull(ud->metatable);
+   setgcref(ud->env, obj2gco(env));
+--- a/src/3rd party/luajit-2/src/lj_dispatch.h
++++ b/src/3rd party/luajit-2/src/lj_dispatch.h
+@@ -79,6 +79,8 @@
+ #endif
+   ASMFunction dispatch[GG_LEN_DISP];	/* Instruction dispatch tables. */
+   BCIns bcff[GG_NUM_ASMFF];		/* Bytecode for ASM fast functions. */
++  /* Addresses for prefetch only. No Lua references. */
++  uint32_t udrecent[16], udcursor;
+ } GG_State;
+ 
+ #define GG_OFS(field)	((int)offsetof(GG_State, field))
+--- a/src/xrGame/Level.cpp
++++ b/src/xrGame/Level.cpp
+@@ -1219,6 +1219,8 @@
+ extern BOOL psLua_ParallelGC;
+ extern BOOL psLua_ParallelGC_debug;
+ 
++extern "C" unsigned ao_frame_gc(lua_State*, int);
++
+ void CLevel::script_gc()
+ {
+ 	if (mt_ph_commander)
+@@ -1232,7 +1234,7 @@
+ 	if (!(psLua_ParallelGC && Device.LuaGC))
+ 	{
+ 		PROF_EVENT("CLevel::script_gc");
+-		lua_gc(ai().script_engine().lua(), LUA_GCSTEP, psLUA_GCSTEP);
++		ao_frame_gc(ai().script_engine().lua(), psLUA_GCSTEP);
+ 	}
+ 	
+ }
+--- a/src/xrSound/SoundRender_Target.cpp
++++ b/src/xrSound/SoundRender_Target.cpp
+@@ -40,7 +40,7 @@
+ 	// 5. Deferred-play-signal (emitter-exist, rendering-false)
+ 	m_pEmitter = E;
+ 	rendering = FALSE;
+-	attach();
++	// get_data opens the decoder lazily on a PCM cache miss.
+ }
+ 
+ void CSoundRender_Target::render()
+--- a/src/xrSound/SoundRender_TargetA.cpp
++++ b/src/xrSound/SoundRender_TargetA.cpp
+@@ -225,5 +225,5 @@
+ void CSoundRender_TargetA::source_changed()
+ {
+ 	dettach();
+-	attach();
+-}
++	// get_data opens the decoder lazily on a PCM cache miss.
++}
+--- a/src/xrGame/UIGameCustom.cpp
++++ b/src/xrGame/UIGameCustom.cpp
+@@ -30,7 +30,8 @@
+ 
+ 	bool operator()(StaticDrawableWrapper* s)
+ 	{
+-		return s->m_name == id;
++		const char* value = *s->m_name;
++		return value == id || (value && id && strcmp(value, id) == 0);
+ 	}
+ };
+ 
