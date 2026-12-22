@@ -253,3 +253,81 @@
  	}
  };
  
+--- a/src/xrEngine/device.cpp
++++ b/src/xrEngine/device.cpp
+@@ -507,7 +507,10 @@
+ 	secondary_tasks.run(&XRay::Engine::GameThread);
+ 	
+ #ifdef ECO_RENDER // ECO_RENDER START
+-	if (Device.Paused() || IsMainMenuActive() || ps_framelimiter)
++	const int frameLimit = ps_framelimiter;
++    const bool pacePresent = frameLimit > 0 &&
++        !Device.Paused() && !IsMainMenuActive() && !Device.dwPrecacheFrame;
++    if (!pacePresent && (Device.Paused() || IsMainMenuActive() || ps_framelimiter))
+ 	{
+ 		PROF_EVENT("Eco Render");
+ 
+@@ -547,7 +550,33 @@
+ 			Statistic->Show();
+ 		}
+ 
+-		End();
++#ifdef ECO_RENDER
++        if (pacePresent)
++        {
++            // Yield whole milliseconds and reserve a short margin for scheduler jitter.
++            // Target the requested cadence without accumulating late frames as a backlog.
++            auto now = std::chrono::high_resolution_clock::now();
++            const auto period = std::chrono::duration_cast<std::chrono::high_resolution_clock::duration>(
++                std::chrono::duration<double>(1.0 / double(frameLimit)));
++            const auto due = tlastf + period;
++            while (now < due)
++            {
++                auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(due - now).count();
++                if (remaining > 1550)
++                    Sleep(static_cast<DWORD>((remaining - 550) / 1000));
++                else if (remaining > 220)
++                    SwitchToThread();
++                else
++                    YieldProcessor();
++                now = std::chrono::high_resolution_clock::now();
++            }
++            tcurrentf = now;
++            const auto tolerance = std::chrono::microseconds(800);
++            tlastf = now > due + tolerance ? now - tolerance : due;
++        }
++#endif
++
++        End();
+ 	}
+ 	Statistic->RenderTOTAL_Real.End();
+ 	Statistic->RenderTOTAL_Real.FrameEnd();
+--- a/src/Layers/xrRender/ModelPool.cpp
++++ b/src/Layers/xrRender/ModelPool.cpp
+@@ -590,6 +590,15 @@
+ 
+ void CModelPool::ClearPool(BOOL b_complete)
+ {
++#if defined(USE_DX11) && !defined(_EDITOR)
++    // net_Stop requests a partial clear before level_Unload. Keep the pool
++    // intact until the full clear can discard now-unused model bases too.
++    // Keep ordinary quickloads and profiles without a full clear unchanged.
++    if (!b_complete && g_pGameLevel && !g_pGameLevel->bReady &&
++        ::Render && ::Render->b_loaded && (psDeviceFlags2.test(rsClearModels) ||
++        psDeviceFlags2.test(rsClearAllResources)))
++        return;
++#endif
+ 	POOL pool;
+ 	{
+ 		xrCriticalSectionGuard g(PoolLock);
+--- a/src/Layers/xrRenderDX10/dx10HW.cpp
++++ b/src/Layers/xrRenderDX10/dx10HW.cpp
+@@ -541,7 +541,7 @@
+ #ifdef DEBUG
+ 	//createDeviceFlags |= D3Dxx_CREATE_DEVICE_DEBUG;
+ #endif
+-    HRESULT R;
++    HRESULT R = S_OK;
+     // Create the device
+     //	DX10 don't need it?
+ 	//u32 GPU		= selectGPU();

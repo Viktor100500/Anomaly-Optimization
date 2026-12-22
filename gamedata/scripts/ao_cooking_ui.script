@@ -1,4 +1,4 @@
--- Anomaly Optimization 1.0.1. Add-on for the existing G.A.M.M.A. cooking dialog.
+-- Anomaly Optimization 1.1.0. Add-on for the existing G.A.M.M.A. cooking dialog.
 -- Slot 0 is the dish, slot 1 is fuel, the rest index ingredients.
 local function hovered(widget)
     -- X-Ray can keep a stale cursor flag after a control disappears.
@@ -48,7 +48,7 @@ function on_game_start()
     local class = item_cooking and item_cooking.UICook
     if not class or installed == class then return end
     if not class.Update or not class.GetSelectedMeal then
-        printf("! AO 1.0.1: unsupported UICook, skipping tooltip fix")
+        printf("! AO 1.1.0: unsupported UICook, skipping tooltip fix")
         return
     end
     class.Update = update_dialog
